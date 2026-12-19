@@ -24,7 +24,12 @@ class StreamingCleaner:
     CLOSERS = {"[": "]", "【": "】"}
 
     def __init__(self, patterns):
-        self.patterns = [re.compile(pattern) for pattern in patterns]
+        self.patterns = []
+        for pattern in patterns:
+            try:
+                self.patterns.append(re.compile(pattern))
+            except re.error as e:
+                logger.warning(f"[FavorSystem] 清理正则无效，已跳过: {pattern!r} ({e})")
         self.buffer = ""
 
     def feed(self, text: str) -> str:
@@ -494,9 +499,29 @@ class FavorPlugin(Star):
         relationship_desc = self.manager.get_favor_level(favor_value)
         req.system_prompt += f"{relationship_desc}"
 
+    def _cleaning_enabled(self) -> bool:
+        """清理开关以当前配置为准，避免运行期修改配置后仍用初始化时的缓存值"""
+        return bool(self.config.get("clean_response", self.clean_response))
+
+    def _cleaning_patterns(self) -> List[str]:
+        """当前生效的清理正则列表"""
+        patterns = self.config.get("clean_patterns")
+        if not isinstance(patterns, list):
+            patterns = self.manager.clean_patterns
+        return [pattern for pattern in patterns if isinstance(pattern, str) and pattern]
+
+    def _clean_text(self, text: str, patterns: List[str]) -> str:
+        """按配置逐条应用清理正则；单条正则无效时记录告警并跳过"""
+        for pattern in patterns:
+            try:
+                text = re.sub(pattern, "", text)
+            except re.error as e:
+                logger.warning(f"[FavorSystem] 清理正则无效，已跳过: {pattern!r} ({e})")
+        return text
+
     @filter.on_llm_request()
     async def install_streaming_filter(self, event: AstrMessageEvent, req: ProviderRequest):
-        if not self.clean_response or event.get_extra("_favor_streaming_filter_installed"):
+        if not self._cleaning_enabled() or event.get_extra("_favor_streaming_filter_installed"):
             return
 
         event.set_extra("_favor_streaming_filter_installed", True)
@@ -504,7 +529,7 @@ class FavorPlugin(Star):
 
         async def send_streaming_with_filter(generator, use_fallback=False):
             async def filtered_generator():
-                cleaner = StreamingCleaner(self.manager.clean_patterns)
+                cleaner = StreamingCleaner(self._cleaning_patterns())
                 async for chain in generator:
                     filtered_chain = self._filter_streaming_chain(chain, cleaner)
                     if filtered_chain is not None:
@@ -563,14 +588,47 @@ class FavorPlugin(Star):
         session_id = event.unified_msg_origin
         self.manager._maintenance()
 
-        original_text = resp.completion_text
-        self.manager.update_favor(user_id, original_text, session_id)
+        original_text = resp.completion_text or ""
+        try:
+            self.manager.update_favor(user_id, original_text, session_id)
+        except Exception as e:
+            # 好感度更新失败不应连带影响回复清理
+            logger.error(f"[FavorSystem] 更新好感度失败: {e}")
 
-        if self.clean_response:
-            cleaned_text = original_text
-            for pattern in self.manager.clean_patterns:
-                cleaned_text = re.sub(pattern, '', cleaned_text)
+        if self._cleaning_enabled():
+            cleaned_text = self._clean_text(original_text, self._cleaning_patterns())
             resp.completion_text = cleaned_text.strip()
+
+    @filter.on_decorating_result(priority=-10000)
+    async def clean_decorated_result(self, event: AstrMessageEvent):
+        """发送前兜底清理
+
+        其他插件（如对话决策类插件）可能在 on_llm_response 之后重新拼装消息链，
+        把原始文本里的标记覆盖回来；这里以最低优先级最后执行一次清理。
+        """
+        if not self._cleaning_enabled():
+            return
+        result = event.get_result()
+        if result is None or not getattr(result, "chain", None):
+            return
+
+        patterns = self._cleaning_patterns()
+        components = []
+        changed = False
+        for component in result.chain:
+            if isinstance(component, Plain) and component.text:
+                cleaned = self._clean_text(component.text, patterns)
+                if cleaned != component.text:
+                    changed = True
+                    if cleaned.strip():
+                        components.append(Plain(cleaned))
+                    continue
+            components.append(component)
+
+        if changed:
+            result.chain = components
+            if not components:
+                event.clear_result()
 
     @filter.command("好感度")
     async def query_favor(self, event: AstrMessageEvent):
