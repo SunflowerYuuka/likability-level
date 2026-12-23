@@ -42,6 +42,14 @@ class StreamingCleaner:
         if hold_from is not None:
             cut = min(cut, hold_from)
 
+        # 完整标记也可能横跨缓冲边界，不能拆成两段分别清理。
+        for start, end in sorted(
+            (m.span() for pattern in self.patterns for m in pattern.finditer(self.buffer)),
+            reverse=True,
+        ):
+            if start < cut < end:
+                cut = start
+
         safe = self.buffer[:cut]
         self.buffer = self.buffer[cut:]
         return self._clean(safe)
@@ -468,13 +476,14 @@ class FavorManager:
         if time_dirty:
             self._save_data(self.last_decrease_time, "last_decrease_time.json")
 
-@register("FavorSystem", "wuyan1003", "好感度管理", "1.4.0", "https://github.com/SunflowerYuuka/likability-level")
+@register("FavorSystem", "wuyan1003", "好感度管理", "1.4.1", "https://github.com/SunflowerYuuka/likability-level")
 class FavorPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
         self.config = config
         self.manager = FavorManager(config)
         self.clean_response = config.get("clean_response", True)
+        logger.info(f"[FavorSystem] 回复清理={self.clean_response}，提前过滤={hasattr(filter, 'on_waiting_llm_request')}")
         if not self._parse_admins():
             logger.warning("[FavorSystem] 未配置插件管理员，且 AstrBot 全局管理员为空，/管理 指令将不可用")
 
@@ -519,13 +528,21 @@ class FavorPlugin(Star):
                 logger.warning(f"[FavorSystem] 清理正则无效，已跳过: {pattern!r} ({e})")
         return text
 
-    @filter.on_llm_request()
-    async def install_streaming_filter(self, event: AstrMessageEvent, req: ProviderRequest):
-        if not self._cleaning_enabled() or event.get_extra("_favor_streaming_filter_installed"):
-            return
+    @getattr(filter, 'on_waiting_llm_request', lambda **kw: lambda fn: fn)(priority=-10000)
+    async def prepare_streaming_filter(self, event: AstrMessageEvent):
+        # 异步运行时可能在请求钩子执行前就进入 send_streaming。
+        self._install_streaming_filter(event)
 
-        event.set_extra("_favor_streaming_filter_installed", True)
-        original_send_streaming = event.send_streaming
+    @filter.on_llm_request(priority=-10000)
+    async def install_streaming_filter(self, event: AstrMessageEvent, req: ProviderRequest):
+        self._install_streaming_filter(event)
+
+    def _install_streaming_filter(self, event: AstrMessageEvent):
+        if not self._cleaning_enabled():
+            return
+        original_send_streaming = getattr(event, 'send_streaming', None)
+        if not callable(original_send_streaming) or event.get_extra('_favor_streaming_filter_installed'):
+            return
 
         async def send_streaming_with_filter(generator, use_fallback=False):
             async def filtered_generator():
@@ -541,6 +558,7 @@ class FavorPlugin(Star):
             await original_send_streaming(filtered_generator(), use_fallback)
 
         event.send_streaming = send_streaming_with_filter
+        event.set_extra('_favor_streaming_filter_installed', True)
 
     def _filter_streaming_chain(self, chain, cleaner: StreamingCleaner):
         if not isinstance(chain, MessageChain) or chain.type in (
